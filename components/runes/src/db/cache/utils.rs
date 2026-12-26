@@ -845,6 +845,89 @@ mod test {
         }
 
         #[tokio::test]
+        async fn from_db_more_inputs_than_bind_parameter_limit() {
+            // 3 bind parameters per input: 22000 inputs (66000 parameters) failed in one statement (BLOCKSPACE-306).
+            let tx_hash =
+                "0x045fe33f1174d6a72084e751735a89746a259c6d3e418b65c03ec0740f924c7b".to_string();
+            let inputs: Vec<TxIn> = (0..22000)
+                .map(|vout| TxIn {
+                    previous_output: OutPoint {
+                        txid: TransactionIdentifier {
+                            hash: tx_hash.clone(),
+                        },
+                        vout,
+                        value: 100,
+                        block_height: 840000,
+                    },
+                    script_sig: "".to_string(),
+                    sequence: 0,
+                    witness: vec![],
+                })
+                .collect();
+            let rune_id = RuneId::new(840000, 25).unwrap();
+            let block_output_cache = hashmap! {};
+            let mut output_cache = LruCache::new(NonZeroUsize::new(1).unwrap());
+            let ctx = Context::empty();
+
+            let mut pg_client = pg_test_client(true, &ctx).await;
+            let mut db_tx = pg_client.transaction().await.unwrap();
+            let block_hash =
+                "0x0000000000000000000044642cc1f64c22579d46a2a149ef2a51f9c98cb622e1".to_string();
+            // Balances on the first and last input, so they come from different chunks.
+            let entries = vec![
+                DbLedgerEntry::from_values(
+                    Some(1000),
+                    rune_id,
+                    &block_hash,
+                    840000,
+                    0,
+                    0,
+                    &tx_hash,
+                    Some(0),
+                    None,
+                    None,
+                    DbLedgerOperation::Receive,
+                    0,
+                ),
+                DbLedgerEntry::from_values(
+                    Some(2000),
+                    rune_id,
+                    &block_hash,
+                    840000,
+                    0,
+                    1,
+                    &tx_hash,
+                    Some(21999),
+                    None,
+                    None,
+                    DbLedgerOperation::Receive,
+                    0,
+                ),
+            ];
+            let _ = pg_insert_ledger_entries(&entries, &mut db_tx, &ctx).await;
+
+            let results = input_rune_balances_from_tx_inputs(
+                &inputs,
+                &block_output_cache,
+                &mut output_cache,
+                &mut db_tx,
+                &ctx,
+            )
+            .await;
+            let _ = db_tx.rollback().await;
+            pg_test_roll_back_migrations(&mut pg_client, &ctx).await;
+
+            assert_eq!(results.len(), 1);
+            let amounts: Vec<u128> = results
+                .get(&rune_id)
+                .unwrap()
+                .iter()
+                .map(|b| b.amount)
+                .collect();
+            assert_eq!(amounts, vec![1000, 2000]);
+        }
+
+        #[tokio::test]
         async fn inputs_without_balances() {
             let inputs = vec![TxIn {
                 previous_output: OutPoint {
