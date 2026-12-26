@@ -776,25 +776,26 @@ async fn update_mime_type_counts<T: GenericClient>(
     counts: &HashMap<String, i32>,
     client: &T,
 ) -> Result<(), String> {
-    if counts.is_empty() {
-        return Ok(());
+    // Mime types come from the inscriber, so a block can carry any number of them: chunk under PostgreSQL's 65535 parameters.
+    let counts: Vec<(&String, &i32)> = counts.iter().collect();
+    for chunk in counts.chunks(BATCH_QUERY_CHUNK_SIZE) {
+        let mut params: Vec<&(dyn ToSql + Sync)> = vec![];
+        for (key, value) in chunk {
+            params.push(*key);
+            params.push(*value);
+        }
+        client
+            .query(
+                &format!(
+                    "INSERT INTO counts_by_mime_type (mime_type, count) VALUES {}
+                    ON CONFLICT (mime_type) DO UPDATE SET count = counts_by_mime_type.count + EXCLUDED.count",
+                    utils::multi_row_query_param_str(chunk.len(), 2)
+                ),
+                &params,
+            )
+            .await
+            .map_err(|e| format!("update_mime_type_counts: {e}"))?;
     }
-    let mut params: Vec<&(dyn ToSql + Sync)> = vec![];
-    for (key, value) in counts {
-        params.push(key);
-        params.push(value);
-    }
-    client
-        .query(
-            &format!(
-                "INSERT INTO counts_by_mime_type (mime_type, count) VALUES {}
-                ON CONFLICT (mime_type) DO UPDATE SET count = counts_by_mime_type.count + EXCLUDED.count",
-                utils::multi_row_query_param_str(counts.len(), 2)
-            ),
-            &params,
-        )
-        .await
-        .map_err(|e| format!("update_mime_type_counts: {e}"))?;
     Ok(())
 }
 
