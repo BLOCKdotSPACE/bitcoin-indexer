@@ -12,6 +12,7 @@ use ordinals_parser::RuneId;
 use postgres::{
     pg_connect_with_retry,
     types::{PgBigIntU32, PgNumericU128, PgNumericU64},
+    BATCH_QUERY_CHUNK_SIZE,
 };
 use refinery::embed_migrations;
 use tokio_postgres::{types::ToSql, Error, Transaction};
@@ -469,6 +470,20 @@ pub async fn pg_get_rune_by_id(
     Some(DbRune::from_pg_row(&row))
 }
 
+/// True if a rune with this name is already in the `runes` table.
+pub async fn pg_rune_name_exists(name: &str, db_tx: &mut Transaction<'_>, ctx: &Context) -> bool {
+    match db_tx
+        .query_opt("SELECT 1 FROM runes WHERE name = $1", &[&name])
+        .await
+    {
+        Ok(row) => row.is_some(),
+        Err(e) => {
+            try_error!(ctx, "error checking rune name: {}", e.to_string());
+            process::exit(1);
+        }
+    }
+}
+
 pub async fn pg_get_rune_total_mints(
     id: &RuneId,
     db_tx: &mut Transaction<'_>,
@@ -504,76 +519,79 @@ pub async fn pg_get_input_rune_balances(
     db_tx: &mut Transaction<'_>,
     ctx: &Context,
 ) -> HashMap<u32, HashMap<RuneId, Vec<InputRuneBalance>>> {
-    // Instead of preparing a statement and running it thousands of times, pull all rows with 1 query.
-    let mut arg_num = 1;
-    let mut args = String::new();
-    let mut data = vec![];
-    for (input_index, tx_id, output) in outputs.iter() {
-        args.push_str(
-            format!(
-                "(${}::bigint,${},${}::bigint),",
-                arg_num,
-                arg_num + 1,
-                arg_num + 2
-            )
-            .as_str(),
-        );
-        arg_num += 3;
-        data.push((PgBigIntU32(*input_index), tx_id, PgBigIntU32(*output)));
-    }
-    args.pop();
-    let mut params: Vec<&(dyn ToSql + Sync)> = vec![];
-    for d in data.iter() {
-        params.push(&d.0);
-        params.push(d.1);
-        params.push(&d.2);
-    }
-    let rows = match db_tx
-        .query(
-            format!(
-                "WITH inputs (index, tx_id, output) AS (VALUES {})
-                SELECT i.index, l.rune_id, l.address, l.amount
-                FROM ledger AS l
-                INNER JOIN inputs AS i USING (tx_id, output)
-                WHERE l.operation = 'receive'",
-                args
-            )
-            .as_str(),
-            &params,
-        )
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            try_error!(
-                ctx,
-                "error retrieving output rune balances: {}",
-                e.to_string()
-            );
-            process::exit(1);
-        }
-    };
+    // Instead of preparing a statement and running it thousands of times, pull rows with one query per chunk. Each input takes
+    // 3 bind parameters and PostgreSQL allows at most 65535 per statement, so a tx with more than 21845 inputs must be split.
     let mut results: HashMap<u32, HashMap<RuneId, Vec<InputRuneBalance>>> = HashMap::new();
-    for row in rows.iter() {
-        let key: PgBigIntU32 = row.get("index");
-        let rune_str: String = row.get("rune_id");
-        let rune_id = RuneId::from_str(rune_str.as_str()).unwrap();
-        let address: Option<String> = row.get("address");
-        let amount: PgNumericU128 = row.get("amount");
-        let input_bal = InputRuneBalance {
-            address,
-            amount: amount.0,
-        };
-        if let Some(input) = results.get_mut(&key.0) {
-            if let Some(rune_bal) = input.get_mut(&rune_id) {
-                rune_bal.push(input_bal);
-            } else {
-                input.insert(rune_id, vec![input_bal]);
+    for chunk in outputs.chunks(BATCH_QUERY_CHUNK_SIZE) {
+        let mut arg_num = 1;
+        let mut args = String::new();
+        let mut data = vec![];
+        for (input_index, tx_id, output) in chunk.iter() {
+            args.push_str(
+                format!(
+                    "(${}::bigint,${},${}::bigint),",
+                    arg_num,
+                    arg_num + 1,
+                    arg_num + 2
+                )
+                .as_str(),
+            );
+            arg_num += 3;
+            data.push((PgBigIntU32(*input_index), tx_id, PgBigIntU32(*output)));
+        }
+        args.pop();
+        let mut params: Vec<&(dyn ToSql + Sync)> = vec![];
+        for d in data.iter() {
+            params.push(&d.0);
+            params.push(d.1);
+            params.push(&d.2);
+        }
+        let rows = match db_tx
+            .query(
+                format!(
+                    "WITH inputs (index, tx_id, output) AS (VALUES {})
+                    SELECT i.index, l.rune_id, l.address, l.amount
+                    FROM ledger AS l
+                    INNER JOIN inputs AS i USING (tx_id, output)
+                    WHERE l.operation = 'receive'",
+                    args
+                )
+                .as_str(),
+                &params,
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                try_error!(
+                    ctx,
+                    "error retrieving output rune balances: {}",
+                    e.to_string()
+                );
+                process::exit(1);
             }
-        } else {
-            let mut map = HashMap::new();
-            map.insert(rune_id, vec![input_bal]);
-            results.insert(key.0, map);
+        };
+        for row in rows.iter() {
+            let key: PgBigIntU32 = row.get("index");
+            let rune_str: String = row.get("rune_id");
+            let rune_id = RuneId::from_str(rune_str.as_str()).unwrap();
+            let address: Option<String> = row.get("address");
+            let amount: PgNumericU128 = row.get("amount");
+            let input_bal = InputRuneBalance {
+                address,
+                amount: amount.0,
+            };
+            if let Some(input) = results.get_mut(&key.0) {
+                if let Some(rune_bal) = input.get_mut(&rune_id) {
+                    rune_bal.push(input_bal);
+                } else {
+                    input.insert(rune_id, vec![input_bal]);
+                }
+            } else {
+                let mut map = HashMap::new();
+                map.insert(rune_id, vec![input_bal]);
+                results.insert(key.0, map);
+            }
         }
     }
     results

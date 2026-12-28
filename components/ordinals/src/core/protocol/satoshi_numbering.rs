@@ -44,6 +44,9 @@ impl TraversalResult {
     }
 }
 
+/// More than a 4 MWU block can hold txs (about 17k at the 60 vB minimum).
+const MAX_HOPS_IN_ONE_BLOCK: u32 = 100_000;
+
 pub fn compute_satoshi_number(
     block_identifier: &BlockIdentifier,
     transaction_identifier: &TransactionIdentifier,
@@ -97,10 +100,20 @@ pub fn compute_satoshi_number(
     };
 
     let mut hops: u32 = 0;
+    // BLOCKSPACE-352: ancestors can be earlier txs of the same block, so a valid trace can take more hops
+    // than the block height (public signet: ~20 per block). Bad data shows as a trace that moves to a later
+    // block or stays in one block for more hops than a block can hold txs.
+    let mut hops_in_block: u32 = 0;
+    let mut last_block_number = ordinal_block_number;
 
     loop {
         hops += 1;
-        if hops as u64 > block_identifier.index {
+        if ordinal_block_number < last_block_number {
+            last_block_number = ordinal_block_number;
+            hops_in_block = 0;
+        }
+        hops_in_block += 1;
+        if ordinal_block_number > last_block_number || hops_in_block > MAX_HOPS_IN_ONE_BLOCK {
             return Err(format!(
                 "Unable to process transaction {} detected after {hops} iterations. Manual investigation required",
                 transaction_identifier.hash
@@ -362,6 +375,61 @@ mod test {
                 outputs: vec![output_value],
             },
         );
+    }
+
+    // BLOCKSPACE-352: a chain of txs inside one block is longer than the block height.
+    #[test]
+    fn compute_sat_through_more_same_block_hops_than_the_height() {
+        let ctx = Context::empty();
+        let config = Config::test_default();
+        drop_all_dbs(&config);
+        let blocks_db = open_blocks_db_with_retry(true, &config, &ctx);
+        let cache = new_traversals_lazy_cache(100);
+        let txid = |i: u64| format!("0x{:016x}{:048x}", i, 0);
+        // Txs 1..=11 in block 3 each spend the one before; tx 11 is the inscription, tx 0 block 2's coinbase.
+        let chain = 11u64;
+        for i in 1..=chain {
+            let id = TransactionIdentifier { hash: txid(i) };
+            cache.insert(
+                (3, id.get_8_hash_bytes()),
+                TransactionBytesCursor {
+                    txid: id.get_8_hash_bytes(),
+                    inputs: vec![TransactionInputBytesCursor {
+                        txin: (TransactionIdentifier { hash: txid(i - 1) }).get_8_hash_bytes(),
+                        block_height: if i == 1 { 2 } else { 3 },
+                        vout: 0,
+                        txin_value: 9_000,
+                    }],
+                    outputs: vec![9_000],
+                },
+            );
+        }
+        insert_standardized_block(
+            &TestBlockBuilder::new()
+                .height(2)
+                .hash(txid(1000))
+                .add_transaction(TestTransactionBuilder::new().hash(txid(0)).build())
+                .build(),
+            &blocks_db,
+            &ctx,
+        );
+
+        let result = compute_satoshi_number(
+            &BlockIdentifier { index: 3, hash: txid(1001) },
+            &TransactionIdentifier { hash: txid(chain) },
+            0,
+            8_000,
+            &Arc::new(cache),
+            &blocks_db,
+            &config,
+            &ctx,
+        );
+        let (result, _, _) = match result {
+            Ok(found) => found,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(result.ordinal_number, 2 * 50 * 100_000_000 + 8_000);
+        assert_eq!(result.transfers, 11);
     }
 
     #[test]
