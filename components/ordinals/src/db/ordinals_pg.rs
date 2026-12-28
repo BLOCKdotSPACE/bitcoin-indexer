@@ -938,7 +938,9 @@ pub async fn update_chain_tip<T: GenericClient>(
 ) -> Result<(), String> {
     client
         .query(
-            "UPDATE chain_tip SET block_height = $1, block_hash = $2",
+            // BLOCKSPACE-312: upsert, so a missing row cannot silently freeze the tip.
+            "INSERT INTO chain_tip (id, block_height, block_hash) VALUES (TRUE, $1, $2)
+            ON CONFLICT (id) DO UPDATE SET block_height = EXCLUDED.block_height, block_hash = EXCLUDED.block_hash",
             &[
                 &PgNumericU64(chain_tip.index),
                 &chain_tip.hash[2..].to_string(),
@@ -1254,7 +1256,7 @@ pub async fn rollback_block<T: GenericClient>(block_height: u64, client: &T) -> 
 #[cfg(test)]
 mod test {
     use bitcoind::types::{
-        OrdinalInscriptionNumber, OrdinalInscriptionRevealData, OrdinalInscriptionTransferData,
+        BlockIdentifier, OrdinalInscriptionNumber, OrdinalInscriptionRevealData, OrdinalInscriptionTransferData,
         OrdinalInscriptionTransferDestination, OrdinalOperation,
     };
     use deadpool_postgres::GenericClient;
@@ -1684,6 +1686,27 @@ mod test {
                 assert_eq!(0, get_sat_rarity_count("common", &client).await);
                 // We don't have a previous block so it goes to none.
                 assert_eq!(None, get_chain_tip_block_height(&client).await?);
+            }
+        }
+        pg_reset_db(&mut pg_client).await?;
+        Ok(())
+    }
+
+    // BLOCKSPACE-312: a missing chain_tip row is recreated, not silently skipped.
+    #[tokio::test]
+    async fn test_update_chain_tip_recreates_missing_row() -> Result<(), String> {
+        let mut pg_client = pg_test_connection().await;
+        ordinals_pg::migrate(&mut pg_client).await?;
+        {
+            let mut ord_client = pg_pool_client(&pg_test_connection_pool()).await?;
+            let client = pg_begin(&mut ord_client).await?;
+            client.execute("DELETE FROM chain_tip", &[]).await.unwrap();
+            assert_eq!(None, ordinals_pg::get_chain_tip(&client).await?);
+            for height in [211314u64, 211315] {
+                let tip = BlockIdentifier { index: height, hash: format!("0x{height:064}") };
+                ordinals_pg::update_chain_tip(&tip, &client).await?;
+                assert_eq!(Some(tip), ordinals_pg::get_chain_tip(&client).await?);
+                assert_eq!(Some(height), get_chain_tip_block_height(&client).await?);
             }
         }
         pg_reset_db(&mut pg_client).await?;
