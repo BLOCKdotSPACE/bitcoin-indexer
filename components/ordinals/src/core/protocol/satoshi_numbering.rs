@@ -429,7 +429,7 @@ mod test {
             Err(e) => panic!("{e}"),
         };
         assert_eq!(result.ordinal_number, 2 * 50 * 100_000_000 + 8_000);
-        assert!(result.transfers as u64 > 3);
+        assert_eq!(result.transfers, 11);
     }
 
     #[test]
