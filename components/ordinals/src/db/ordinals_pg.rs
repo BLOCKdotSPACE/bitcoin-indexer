@@ -938,7 +938,9 @@ pub async fn update_chain_tip<T: GenericClient>(
 ) -> Result<(), String> {
     client
         .query(
-            "UPDATE chain_tip SET block_height = $1, block_hash = $2",
+            // BLOCKSPACE-312: upsert, so a missing row cannot silently freeze the tip.
+            "INSERT INTO chain_tip (id, block_height, block_hash) VALUES (TRUE, $1, $2)
+            ON CONFLICT (id) DO UPDATE SET block_height = EXCLUDED.block_height, block_hash = EXCLUDED.block_hash",
             &[
                 &PgNumericU64(chain_tip.index),
                 &chain_tip.hash[2..].to_string(),
